@@ -18,7 +18,13 @@ fi
 day=$((10#${d:6:2}))
 if [ "$d" -eq "$END" ] || [ $((day % 2)) -eq 1 ]; then want=off; else want=on; fi
 
-if "$SW" status | grep -q "^ROUNDTRIP_OK .*'enabled': True"; then cur=on; else cur=off; fi
+# Capture first: piping into grep -q under pipefail can fail on SIGPIPE.
+st=$("$SW" status 2>&1) || true
+case "$st" in
+  *"ROUNDTRIP_OK flood_suppression={'enabled': True"*) cur=on ;;
+  *"ROUNDTRIP_OK"*) cur=off ;;
+  *) echo "$d: cannot read current setting:"; echo "$st"; exit 3 ;;
+esac
 echo "$d: want=$want current=$cur"
 [ "${1:-}" = "--dry-run" ] && exit 0
 if [ "$cur" = "$want" ]; then
