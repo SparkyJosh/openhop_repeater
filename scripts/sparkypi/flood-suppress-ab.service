@@ -1,0 +1,7 @@
+[Unit]
+Description=SparkyPi flood suppression A/B daily switch
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/fs-schedule.sh

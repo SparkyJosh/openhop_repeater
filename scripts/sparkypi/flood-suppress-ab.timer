@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily 19:30 Pacific: SparkyPi flood suppression A/B switch
+
+[Timer]
+OnCalendar=*-*-* 19:30:00 America/Los_Angeles
+Persistent=true
+
+[Install]
+WantedBy=timers.target
