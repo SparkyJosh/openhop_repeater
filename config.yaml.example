@@ -35,6 +35,22 @@ repeater:
   # Enable quality-based packet filtering and adaptive delays
   use_score_for_tx: false
 
+  # Flood suppression (experimental, off by default).
+  # While a relayed flood waits out its random TX delay, count how many OTHER
+  # relays are heard repeating it. If at least min_copies different relays are
+  # heard at or above min_snr_db, skip this node's repeat: those relays are
+  # close enough that their copies already cover much of this node's area.
+  # Strong copies only, so a weak, distant relay never silences this node.
+  # protect_first_hop keeps floods heard straight from their originator (no
+  # path yet) always repeated, since this node may be that sender's only
+  # first hop, e.g. a handheld companion. Direct-routed and locally sent
+  # packets are never suppressed.
+  flood_suppression:
+    enabled: false
+    min_copies: 2
+    min_snr_db: 5.0
+    protect_first_hop: true
+
   # Multi-ack redundancy (0 = off, 1 = on; matches MeshCore's multi.acks pref).
   # When on, a relayed routed ACK is preceded by a MULTIPART-wrapped copy so
   # ACKs survive lossy links. Also settable via the mesh CLI: set multi.acks
