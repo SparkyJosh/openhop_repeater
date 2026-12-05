@@ -8,7 +8,7 @@ from collections import OrderedDict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from openhop_core.node.handlers.base import BaseHandler
 from openhop_core.protocol import Packet
@@ -87,6 +87,7 @@ class DropReason(str, Enum):
     PATH_TOO_LONG = "Path too long"
     INVALID_ADVERT = "Invalid advert packet"
     MULTIPART = "Multipart"
+    FLOOD_SUPPRESSED = "Flood suppressed"
 
     # Python 3.11+ formats a (str, Enum) member as "DropReason.X" under str()/%s;
     # return the value so log lines and stored records keep the plain reason text.
@@ -204,6 +205,10 @@ class RepeaterHandler(BaseHandler):
         self.score_threshold = config.get("repeater", {}).get("score_threshold", 0.3)
         self.multi_acks = self._normalize_multi_acks(config)
         self.max_flood_hops = config.get("repeater", {}).get("max_flood_hops", 64)
+        self._load_flood_suppression_config(config)
+        # pkt_hash -> set of last-hop hashes heard for a flood whose forward is
+        # waiting out its TX delay. Only populated while flood suppression is on.
+        self._pending_flood_copies: Dict[str, Set[str]] = {}
         self.send_advert_interval_hours = config.get("repeater", {}).get(
             "send_advert_interval_hours", 10
         )
@@ -249,6 +254,9 @@ class RepeaterHandler(BaseHandler):
         self.sent_direct_count = 0
         self.flood_dup_count = 0
         self.direct_dup_count = 0
+        # Flood suppression: forwards that waited for copies, and those skipped.
+        self.flood_suppress_checked_count = 0
+        self.flood_suppressed_count = 0
 
         # Storage collector for persistent packet logging
         try:
@@ -404,6 +412,9 @@ class RepeaterHandler(BaseHandler):
         original_path_hashes = packet.get_path_hashes_hex()
         path_hash_size = packet.get_path_hash_size()
 
+        if not local_transmission and self._pending_flood_copies:
+            self._note_flood_copy(pkt_hash_full, route_type, original_path_hashes, snr)
+
         if not local_transmission:
             payload_type = (
                 packet.get_payload_type() if hasattr(packet, "get_payload_type") else None
@@ -449,9 +460,23 @@ class RepeaterHandler(BaseHandler):
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(f"Local transmission: calculated delay {delay:.3f}s")
 
+        # Flood suppression (off by default): wait out the TX delay listening,
+        # and skip the forward if enough other relays were heard repeating it.
+        suppressed = False
+        waited_delay_s = None
+        if result and self._flood_suppression_applies(
+            result, route_type, original_path_hashes, local_transmission
+        ):
+            fwd_pkt, delay = result
+            waited_delay_s = delay
+            suppressed = await self._listen_for_flood_copies(
+                pkt_hash_full, original_path_hashes, delay
+            )
+            result = None if suppressed else (fwd_pkt, 0.0)
+
         if result:
             fwd_pkt, delay = result
-            tx_delay_ms = delay * 1000.0
+            tx_delay_ms = (waited_delay_s if waited_delay_s is not None else delay) * 1000.0
 
             # Capture the forwarded path (after modification)
             forwarded_path_hashes = fwd_pkt.get_path_hashes_hex()
@@ -597,6 +622,10 @@ class RepeaterHandler(BaseHandler):
                         tx_egress = (tx_egress or []) + extra_egress
                 except Exception as e:
                     logger.warning(f"Multi-ack redundancy TX failed: {e}")
+        elif suppressed:
+            self.dropped_count += 1
+            drop_reason = DropReason.FLOOD_SUPPRESSED
+            tx_delay_ms = (waited_delay_s or 0.0) * 1000.0  # how long it listened
         else:
             self.dropped_count += 1
             # Determine drop reason
@@ -627,7 +656,8 @@ class RepeaterHandler(BaseHandler):
                 )
 
         # Check if this is a duplicate
-        is_dupe = pkt_hash_full in self.seen_packets and not transmitted
+        # A suppressed forward is the first copy heard, not a duplicate.
+        is_dupe = pkt_hash_full in self.seen_packets and not transmitted and not suppressed
 
         # Set drop reason for duplicates and count flood vs direct dups
         if is_dupe and drop_reason is None:
@@ -1619,6 +1649,104 @@ class RepeaterHandler(BaseHandler):
         (MeshCore RadioLibWrappers packetScoreInt)."""
         return packet_score(snr, spreading_factor, packet_len)
 
+    # ------------------------------------------------------------------
+    # Flood suppression
+    # ------------------------------------------------------------------
+
+    def _load_flood_suppression_config(self, config: dict) -> None:
+        """Read repeater.flood_suppression. Disabled unless explicitly enabled."""
+        cfg = config.get("repeater", {}).get("flood_suppression") or {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        self.flood_suppression_enabled = bool(cfg.get("enabled", False))
+        try:
+            self.flood_suppress_min_copies = max(1, int(cfg.get("min_copies", 2)))
+        except (TypeError, ValueError):
+            self.flood_suppress_min_copies = 2
+        try:
+            self.flood_suppress_min_snr_db = float(cfg.get("min_snr_db", 5.0))
+        except (TypeError, ValueError):
+            self.flood_suppress_min_snr_db = 5.0
+        self.flood_suppress_protect_first_hop = bool(cfg.get("protect_first_hop", True))
+
+    def _flood_suppression_applies(
+        self,
+        result,
+        route_type: int,
+        original_path_hashes: Optional[List[str]],
+        local_transmission: bool,
+    ) -> bool:
+        """Whether this forward may be skipped if enough copies are overheard.
+
+        Only relayed floods qualify. Never: anything originated here, direct
+        routes, forwards that carry multi-ack extras, or (by default) floods
+        heard straight from their originator -- this node may be that
+        sender's only first hop, e.g. a handheld that reaches one repeater.
+        """
+        if not self.flood_suppression_enabled or local_transmission:
+            return False
+        if route_type not in (ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD):
+            return False
+        if getattr(result, "extras", ()):
+            return False
+        if self.flood_suppress_protect_first_hop and not original_path_hashes:
+            return False
+        return True
+
+    @staticmethod
+    def _last_hop(path_hashes: Optional[List[str]]) -> str:
+        return path_hashes[-1] if path_hashes else ""
+
+    def _note_flood_copy(
+        self,
+        pkt_hash: str,
+        route_type: int,
+        path_hashes: Optional[List[str]],
+        snr,
+    ) -> None:
+        """Count a strong copy of a flood whose own forward is still waiting."""
+        heard = self._pending_flood_copies.get(pkt_hash)
+        if heard is None:
+            return
+        if route_type not in (ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD):
+            return
+        try:
+            if float(snr) < self.flood_suppress_min_snr_db:
+                return
+        except (TypeError, ValueError):
+            return
+        heard.add(self._last_hop(path_hashes))
+
+    async def _listen_for_flood_copies(
+        self, pkt_hash: str, path_hashes: Optional[List[str]], delay_s: float
+    ) -> bool:
+        """Wait out the TX delay; return True if the forward should be skipped.
+
+        Copies are keyed by the relay that sent them (last path hash), so one
+        relay heard twice counts once, and the relay we heard first does not
+        count at all: suppression needs min_copies *other* strong relays to
+        have repeated the flood while we waited.
+        """
+        self.flood_suppress_checked_count += 1
+        heard = {self._last_hop(path_hashes)}
+        self._pending_flood_copies[pkt_hash] = heard
+        try:
+            if delay_s > 0:
+                await asyncio.sleep(delay_s)
+        finally:
+            self._pending_flood_copies.pop(pkt_hash, None)
+        others = len(heard) - 1
+        if others >= self.flood_suppress_min_copies:
+            self.flood_suppressed_count += 1
+            logger.info(
+                "Flood suppressed: %d other relays repeated it at >= %.1f dB SNR within %.0f ms",
+                others,
+                self.flood_suppress_min_snr_db,
+                delay_s * 1000.0,
+            )
+            return True
+        return False
+
     def _calculate_tx_delay(self, packet: Packet, snr: float = 0.0) -> float:
 
         packet_len = packet.get_raw_length()
@@ -2558,6 +2686,8 @@ class RepeaterHandler(BaseHandler):
             "sent_direct_count": self.sent_direct_count,
             "flood_dup_count": self.flood_dup_count,
             "direct_dup_count": self.direct_dup_count,
+            "flood_suppress_checked_count": self.flood_suppress_checked_count,
+            "flood_suppressed_count": self.flood_suppressed_count,
             "rx_per_hour": rx_per_hour,
             "forwarded_per_hour": forwarded_per_hour,
             "recent_packets": list(self.recent_packets),
@@ -2808,6 +2938,7 @@ class RepeaterHandler(BaseHandler):
             self.send_advert_interval_hours = repeater_config.get("send_advert_interval_hours", 10)
             self.cache_ttl = repeater_config.get("cache_ttl", 60)
             self.max_flood_hops = repeater_config.get("max_flood_hops", 64)
+            self._load_flood_suppression_config(self.config)
             self.neighbour_link_tracker.refresh_config(self.config)
             self.loop_detect_mode = self._normalize_loop_detect_mode(
                 self.config.get("mesh", {}).get("loop_detect", LOOP_DETECT_OFF)
