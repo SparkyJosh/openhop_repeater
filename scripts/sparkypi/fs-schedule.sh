@@ -8,7 +8,7 @@
 set -euo pipefail
 SW=/usr/local/sbin/flood-suppress.sh
 START=20261204
-END=20261219
+END=20261221
 
 d=${FS_TODAY:-$(TZ=America/Los_Angeles date +%Y%m%d)}
 if [ "$d" -lt "$START" ] || [ "$d" -gt "$END" ]; then
