@@ -480,15 +480,28 @@ class RepeaterHandler(BaseHandler):
         if result and self._flood_suppression_applies(
             result, route_type, original_path_hashes, local_transmission
         ):
-            fwd_pkt, delay = result
-            waited_delay_s = delay
-            suppressed = await self._listen_for_flood_copies(
-                pkt_hash_full,
-                original_path_hashes,
-                delay,
-                packet_type=self._payload_type_name(packet),
-            )
-            result = None if suppressed else (fwd_pkt, 0.0)
+            packet_type = self._payload_type_name(packet)
+            if packet_type in self.flood_suppress_protect_types:
+                # Protected type: forwarded as usual, without listening for copies.
+                self.flood_suppress_protected_count = getattr(
+                    self, "flood_suppress_protected_count", 0
+                ) + 1
+                logger.info(
+                    "Flood protected, forwarding: [type=%s hops=%d hash=%s]",
+                    packet_type,
+                    len(original_path_hashes or []),
+                    (pkt_hash_full or "")[:16],
+                )
+            else:
+                fwd_pkt, delay = result
+                waited_delay_s = delay
+                suppressed = await self._listen_for_flood_copies(
+                    pkt_hash_full,
+                    original_path_hashes,
+                    delay,
+                    packet_type=packet_type,
+                )
+                result = None if suppressed else (fwd_pkt, 0.0)
 
         if result:
             fwd_pkt, delay = result
@@ -1686,6 +1699,16 @@ class RepeaterHandler(BaseHandler):
         except (TypeError, ValueError):
             self.flood_suppress_min_snr_db = 5.0
         self.flood_suppress_protect_first_hop = bool(cfg.get("protect_first_hop", True))
+        # Payload types that are always forwarded (never held back), e.g. ["ACK", "PATH"]:
+        # delivery confirmations and route replies for direct messages.
+        raw = cfg.get("protect_types") or []
+        if isinstance(raw, str):
+            raw = raw.split(",")
+        if not isinstance(raw, (list, tuple, set)):
+            raw = []
+        self.flood_suppress_protect_types = frozenset(
+            str(t).strip().upper() for t in raw if str(t).strip()
+        )
 
     def _flood_suppression_applies(
         self,
@@ -1776,11 +1799,12 @@ class RepeaterHandler(BaseHandler):
         weak.discard(first)
         weak -= heard
         best = max((v for k, v in snrs.items() if k != first), default=None)
-        detail = "[type=%s hops=%d weak=%d best=%s]" % (
+        detail = "[type=%s hops=%d weak=%d best=%s hash=%s]" % (
             packet_type or "?",
             len(path_hashes or []),
             len(weak),
             f"{best:.1f}dB" if best is not None else "-",
+            (pkt_hash or "")[:16],
         )
         if others >= self.flood_suppress_min_copies:
             self.flood_suppressed_count += 1
