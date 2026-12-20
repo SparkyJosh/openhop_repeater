@@ -12,8 +12,11 @@ import pytest
 from openhop_core.protocol import Packet
 from openhop_core.protocol.constants import (
     PAYLOAD_TYPE_ACK,
+    PAYLOAD_TYPE_ADVERT,
+    PAYLOAD_TYPE_ANON_REQ,
     PAYLOAD_TYPE_GRP_TXT,
     PAYLOAD_TYPE_PATH,
+    PAYLOAD_TYPE_TXT_MSG,
     PH_TYPE_SHIFT,
     ROUTE_TYPE_FLOOD,
 )
@@ -113,3 +116,83 @@ def test_protect_types_config_forms():
     assert _handler().flood_suppress_protect_types == frozenset()
     assert _handler(protect_types="ack,path").flood_suppress_protect_types == frozenset({"ACK", "PATH"})
     assert _handler(protect_types=7).flood_suppress_protect_types == frozenset()
+
+
+# ---- Phase 2: "protect the locals" -------------------------------------------------------
+
+PHASE2 = dict(addressed_only=True, protect_local_dst_hours=24,
+              protect_types=["GRP_TXT", "GRP_DATA", "ADVERT", "ACK", "PATH"])
+
+
+def _dm(dst: int, src: int, path: bytes, tag: int = 1) -> Packet:
+    """A TXT_MSG flood: payload[0] = destination hash, payload[1] = sender hash."""
+    return _flood(path, PAYLOAD_TYPE_TXT_MSG, payload=bytes([dst, src, tag, 0x44, 0x55, 0x66]))
+
+
+async def _hear(h, pkt):
+    await h(pkt, {"snr": 9.0, "rssi": -70})
+    await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+async def test_phase2_channel_messages_are_never_held_back(caplog):
+    caplog.set_level(logging.INFO, logger="RepeaterHandler")
+    h = _handler(addressed_only=True, protect_local_dst_hours=24)   # no protect_types at all
+    sent = await _run(h, _flood(b"\x11"), [(_flood(b"\x11\x22"), 9.0), (_flood(b"\x11\x33"), 9.0)])
+    assert sent == 1
+    assert any("why=not-addressed" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_phase2_dm_to_a_non_local_radio_is_still_suppressed():
+    h = _handler(**PHASE2)
+    sent = await _run(h, _dm(0x6B, 0x01, b"\x11"), [(_dm(0x6B, 0x01, b"\x11\x22"), 9.0),
+                                                     (_dm(0x6B, 0x01, b"\x11\x33"), 9.0)])
+    assert sent == 0 and h.flood_suppressed_count == 1
+
+
+@pytest.mark.asyncio
+async def test_phase2_dm_to_a_local_radio_is_protected(caplog):
+    caplog.set_level(logging.INFO, logger="RepeaterHandler")
+    h = _handler(**PHASE2)
+    await _hear(h, _dm(0x01, 0x5A, b"", tag=9))          # 0x5A heard first-hand: it is local
+    assert h._is_local_radio("5A")
+    before = h.dispatcher.send_packet.call_count
+    sent = await _run(h, _dm(0x5A, 0x01, b"\x11"), [(_dm(0x5A, 0x01, b"\x11\x22"), 9.0),
+                                                     (_dm(0x5A, 0x01, b"\x11\x33"), 9.0)])
+    assert sent - before == 1
+    assert h.flood_suppress_local_protected_count == 1
+    assert any("why=local-dst" in r.getMessage() for r in caplog.records)
+    stats = h.get_stats()
+    assert stats["flood_suppress_local_radios"] >= 1 and stats["flood_suppress_local_protected_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_phase2_what_teaches_a_local_radio():
+    h = _handler(**PHASE2)
+    await _hear(h, _flood(b"", PAYLOAD_TYPE_ADVERT, payload=bytes([0x77]) + bytes(120)))
+    await _hear(h, _flood(b"", PAYLOAD_TYPE_ANON_REQ, payload=bytes([0x01, 0x66]) + bytes(40)))
+    await _hear(h, _flood(b"", PAYLOAD_TYPE_GRP_TXT, payload=bytes([0x55, 0x44, 0x33, 0x22])))  # no sender
+    await _hear(h, _dm(0x01, 0x4C, b"\x11", tag=3))      # relayed: one hop away, not local
+    assert h._is_local_radio("77") and h._is_local_radio("66")
+    assert not h._is_local_radio("55") and not h._is_local_radio("4C")
+
+
+@pytest.mark.asyncio
+async def test_phase2_local_radios_expire_and_learning_is_off_without_hours():
+    h = _handler(**PHASE2)
+    await _hear(h, _dm(0x01, 0x5A, b"", tag=4))
+    h._flood_local_seen["5A"] -= 25 * 3600               # last heard 25 h ago
+    assert not h._is_local_radio("5A")
+    off = _handler(addressed_only=True)                  # phase-2 learning not configured
+    await _hear(off, _dm(0x01, 0x5A, b"", tag=5))
+    assert not off._flood_local_seen
+
+
+def test_phase2_config_forms():
+    h = _handler()
+    assert h.flood_suppress_addressed_only is False and h.flood_suppress_local_hours == 0.0
+    h = _handler(addressed_only=True, protect_local_dst_hours="24")
+    assert h.flood_suppress_addressed_only is True and h.flood_suppress_local_hours == 24.0
+    assert _handler(protect_local_dst_hours="junk").flood_suppress_local_hours == 0.0
+    assert _handler(protect_local_dst_hours=-3).flood_suppress_local_hours == 0.0

@@ -67,6 +67,11 @@ _PAYLOAD_TYPE_NAMES = {
 }
 
 
+# Payload types that carry a 1-byte destination hash (payload[0]): the only floods phase 2
+# ("protect the locals") may hold back, and only when that destination is not a local radio.
+_ADDRESSED_TYPES = frozenset({"REQ", "RESPONSE", "TXT_MSG", "PATH", "ANON_REQ"})
+
+
 class DropReason(str, Enum):
     """Canonical, non-alarming reasons a packet was intentionally not retransmitted.
 
@@ -221,6 +226,10 @@ class RepeaterHandler(BaseHandler):
         # and the best SNR heard from each relay.
         self._pending_flood_weak: Dict[str, Set[str]] = {}
         self._pending_flood_snrs: Dict[str, Dict[str, float]] = {}
+        # 1-byte hash -> monotonic time last heard first-hand (zero hops) as a flood's
+        # originator: the "local" radios phase 2 never holds addressed floods back from.
+        self._flood_local_seen: "OrderedDict[str, float]" = OrderedDict()
+        self.flood_suppress_local_protected_count = 0
         self.send_advert_interval_hours = config.get("repeater", {}).get(
             "send_advert_interval_hours", 10
         )
@@ -427,6 +436,8 @@ class RepeaterHandler(BaseHandler):
 
         if not local_transmission and self._pending_flood_copies:
             self._note_flood_copy(pkt_hash_full, route_type, original_path_hashes, snr)
+        if not local_transmission and not original_path_hashes:
+            self._note_local_origin(packet, route_type)
 
         if not local_transmission:
             payload_type = (
@@ -481,14 +492,18 @@ class RepeaterHandler(BaseHandler):
             result, route_type, original_path_hashes, local_transmission
         ):
             packet_type = self._payload_type_name(packet)
-            if packet_type in self.flood_suppress_protect_types:
-                # Protected type: forwarded as usual, without listening for copies.
+            protect_reason = self._flood_protect_reason(packet, packet_type)
+            if protect_reason:
+                # Protected: forwarded as usual, without listening for copies.
                 self.flood_suppress_protected_count = getattr(
                     self, "flood_suppress_protected_count", 0
                 ) + 1
+                if protect_reason == "local-dst":
+                    self.flood_suppress_local_protected_count += 1
                 logger.info(
-                    "Flood protected, forwarding: [type=%s hops=%d hash=%s]",
+                    "Flood protected, forwarding: [type=%s why=%s hops=%d hash=%s]",
                     packet_type,
+                    protect_reason,
                     len(original_path_hashes or []),
                     (pkt_hash_full or "")[:16],
                 )
@@ -1709,6 +1724,15 @@ class RepeaterHandler(BaseHandler):
         self.flood_suppress_protect_types = frozenset(
             str(t).strip().upper() for t in raw if str(t).strip()
         )
+        # Phase 2 ("protect the locals"). addressed_only: anything that is not an
+        # addressed flood (REQ/RESPONSE/TXT_MSG/PATH/ANON_REQ) is always forwarded.
+        # protect_local_dst_hours: never hold back an addressed flood whose destination
+        # was heard first-hand (zero hops) within this many hours; 0 = off.
+        self.flood_suppress_addressed_only = bool(cfg.get("addressed_only", False))
+        try:
+            self.flood_suppress_local_hours = max(0.0, float(cfg.get("protect_local_dst_hours") or 0))
+        except (TypeError, ValueError):
+            self.flood_suppress_local_hours = 0.0
 
     def _flood_suppression_applies(
         self,
@@ -1733,6 +1757,50 @@ class RepeaterHandler(BaseHandler):
         if self.flood_suppress_protect_first_hop and not original_path_hashes:
             return False
         return True
+
+    _LOCAL_SEEN_MAX = 1024
+
+    def _note_local_origin(self, packet, route_type: int) -> None:
+        """Remember the originator of a flood heard first-hand (empty path) as local.
+
+        Only while phase 2 is configured. The originator's 1-byte hash comes from the
+        payload: src byte of REQ/RESPONSE/TXT_MSG/PATH, first key byte of ADVERT and of
+        ANON_REQ's sender key. GRP_TXT and ACK carry no sender, so they teach nothing.
+        """
+        if not self.flood_suppress_local_hours:
+            return
+        if route_type not in (ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD):
+            return
+        name = self._payload_type_name(packet)
+        payload = getattr(packet, "payload", None) or b""
+        if name in ("REQ", "RESPONSE", "TXT_MSG", "PATH", "ANON_REQ") and len(payload) >= 2:
+            origin = payload[1]
+        elif name == "ADVERT" and len(payload) >= 1:
+            origin = payload[0]
+        else:
+            return
+        key = f"{origin:02X}"
+        seen = self._flood_local_seen
+        seen[key] = time.monotonic()
+        seen.move_to_end(key)
+        while len(seen) > self._LOCAL_SEEN_MAX:
+            seen.popitem(last=False)
+
+    def _is_local_radio(self, hash_hex: str) -> bool:
+        when = self._flood_local_seen.get(hash_hex)
+        return when is not None and (time.monotonic() - when) <= self.flood_suppress_local_hours * 3600.0
+
+    def _flood_protect_reason(self, packet, packet_type: Optional[str]) -> Optional[str]:
+        """Why this relayed flood must be forwarded without the copy check, or None."""
+        if packet_type in self.flood_suppress_protect_types:
+            return "type"
+        if self.flood_suppress_addressed_only and packet_type not in _ADDRESSED_TYPES:
+            return "not-addressed"
+        if self.flood_suppress_local_hours and packet_type in _ADDRESSED_TYPES:
+            payload = getattr(packet, "payload", None) or b""
+            if len(payload) >= 1 and self._is_local_radio(f"{payload[0]:02X}"):
+                return "local-dst"
+        return None
 
     @staticmethod
     def _last_hop(path_hashes: Optional[List[str]]) -> str:
@@ -2787,6 +2855,11 @@ class RepeaterHandler(BaseHandler):
             "direct_dup_count": self.direct_dup_count,
             "flood_suppress_checked_count": self.flood_suppress_checked_count,
             "flood_suppressed_count": self.flood_suppressed_count,
+            "flood_suppress_protected_count": getattr(self, "flood_suppress_protected_count", 0),
+            "flood_suppress_local_protected_count": self.flood_suppress_local_protected_count,
+            "flood_suppress_local_radios": sum(
+                1 for k in list(self._flood_local_seen) if self._is_local_radio(k)
+            ),
             "rx_per_hour": rx_per_hour,
             "forwarded_per_hour": forwarded_per_hour,
             "recent_packets": list(self.recent_packets),
