@@ -1,0 +1,8 @@
+day_utc,mode,phase,on_air_hours,floods_heard,forwarded,receiver_got_forwarded_pct,skipped,skipped_pct,receiver_got_skipped_pct,receiver_missed_pct,note
+2026-12-15,ON,1,24,7246,,100,1996,27.5,0.8,,old radio
+2026-12-17,ON,1,24,8354,,,2301,27.5,0.1,,old radio; transmit fault (forwarded column not valid)
+2026-12-21,ON,1,24,8321,5871,99.6,2434,29.3,0.1,29.2,Station G3 + roof antenna
+2026-12-22,OFF,-,16.9,7237,7218,99.5,0,0,,0,radio froze 06:45-13:30Z
+2026-12-23,ON,2,24,8082,7369,99.4,698,8.6,0.4,8.6,
+2026-12-24,OFF,-,14.7,5242,5226,99.7,0,0,,0,radio froze 04:42-13:36Z
+2026-12-25,ON,2,15.3,5412,4812,99.5,592,10.9,3.5,10.6,radio froze 05:26-13:50Z
