@@ -102,7 +102,10 @@ day is 2026-12-23 (UTC).
 
 The same daily ON/OFF switch continues to 2027-01-04.
 
-### Phase 2 results so far (2 ON days, updated 2026-12-26)
+### Phase 2 results so far (4 ON days, updated 2026-12-31)
+
+**The test is still running** (to 2027-01-04). These are interim numbers through the 12-30 (UTC) day; the final
+results, airtime in seconds per hour and the local-radio rule check follow after the last day.
 
 Same method as phase 1: every flood the repeater heard first-hand is matched by packet hash against the second
 (dependent) receiver's log.
@@ -114,32 +117,39 @@ Same method as phase 1: every flood the repeater heard first-hand is matched by 
 | 12-23 | **phase 2 ON** | 8,082 | 7,369 (99.4%) | 698 (8.6%) | 0.4% | **8.6%** |
 | 12-24 | OFF | 5,242 | 5,226 (99.7%) | 0 | - | 0 |
 | 12-25 | **phase 2 ON*** | 5,412 | 4,812 (99.5%) | 592 (10.9%) | 3.5% | **10.6%** |
+| 12-26 | OFF | 6,632 | 6,612 (99.5%) | 0 | - | 0 |
+| 12-27 | **phase 2 ON** | 7,016 | 6,293 (99.5%) | 706 (10.1%) | 3.5% | **9.7%** |
+| 12-28 | OFF | 7,635 | 7,623 (99.6%) | 0 | - | 0 |
+| 12-29 | **phase 2 ON** | 7,277 | 6,383 (99.7%) | 882 (12.1%) | 2.2% | **11.9%** |
+| 12-30 | OFF | 7,638 | 7,627 (99.6%) | 0 | - | 0 |
 
 \*12-25: the repeater's radio (a KISS modem) froze for 8.4 h, so only 15.3 h are on air. 12-22 and 12-24 also lost
 part of the day to the same fault. The match only counts floods the repeater actually heard, so off-air hours drop
-out of both modes instead of counting as misses.
+out of both modes instead of counting as misses. 12-27 and 12-29 lost 10-15 minutes each (a short modem freeze and
+a power-supply move); since 12-29 a smart plug lets the modem be power-cycled automatically, so a freeze now costs
+minutes instead of hours.
 
 What was skipped (floods the repeater heard first-hand, receiver window):
 
-| Type | 12-23 | 12-25 |
-|---|---|---|
-| TXT_MSG (private message) | 338 | 253 |
-| REQ | 236 | 220 |
-| ANON_REQ | 59 | 76 |
-| RESPONSE | 65 | 43 |
-| Channel, advert, ACK, PATH, GRP_DATA | 0 | 0 |
+| Type | 12-23 | 12-25 | 12-27 | 12-29 |
+|---|---|---|---|---|
+| TXT_MSG (private message) | 338 | 253 | 266 | 360 |
+| REQ | 236 | 220 | 289 | 284 |
+| ANON_REQ | 59 | 76 | 70 | 176 |
+| RESPONSE | 65 | 43 | 81 | 62 |
+| Channel, advert, ACK, PATH, GRP_DATA | 0 | 0 | 0 | 0 |
 
 **Answers to the phase 2 questions so far:**
 
 1. **Delivery: yes for everything phase 2 protects.** No channel message, advert, ACK, PATH or GRP_DATA packet was
-   skipped, and on ON days the receiver got 99.4-99.5% of what the repeater forwarded (OFF days: 99.5-99.7%).
-   **What a dependent radio still loses is 9-11% of the day's floods, all of them private messages and
+   skipped on any of the 4 ON days, and the receiver got 99.4-99.7% of what the repeater forwarded (OFF days:
+   99.5-99.7%). **What a dependent radio still loses is 9-12% of the day's floods, all of them private messages and
    requests addressed to radios further away.** Those skipped floods almost never reached the receiver some other
-   way (0.4% and 3.5%), so "two other strong repeaters carried it" does not mean it reached this area.
-2. **Airtime: about 12% fewer transmissions.** With the same traffic heard (406 vs 409 packets per hour, off-air
-   hours left out), the repeater relayed 362 packets per hour on the 12-24 OFF day and 318 on the 12-25 ON day.
-   Phase 1 saved 27%. Skips are 30-38% of phase 1's rate, a little above the "at most 28%" estimate made from one
-   day's traffic mix. This is one pair of days; an airtime (seconds per hour) figure will follow at the end.
+   way (0.4-3.5%), so "two other strong repeaters carried it" does not mean it reached this area.
+2. **Airtime: about 12-13% fewer transmissions.** Counting on-air hours only, the repeater relayed 88-92% of the
+   packets it heard on OFF days (12-24, 12-26, 12-28, 12-30) and 78-79% on ON days (12-25, 12-27, 12-29).
+   Phase 1 saved 27%. Skips are 29-44% of phase 1's rate, above the "at most 28%" estimate made from one
+   day's traffic mix. An airtime (seconds per hour) figure will follow at the end.
 3. **The local-radio rule:** on 12-23, 47 addressed floods were forwarded because their destination is a radio the
    repeater hears directly. Whether the short (1-2 byte) destination IDs cause extra forwards will be checked at the end.
 4. **Worth it?** Not decided yet. Phase 2 removes the channel-traffic cost completely, but keeps under half of
