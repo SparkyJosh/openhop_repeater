@@ -11,3 +11,4 @@ day_utc,mode,phase,on_air_hours,floods_heard,forwarded,receiver_got_forwarded_pc
 2026-12-28,OFF,-,24,7635,7623,99.6,0,0,,0,interim
 2026-12-29,ON,2,23.8,7277,6383,99.7,882,12.1,2.2,11.9,power-supply move; interim
 2026-12-30,OFF,-,24,7638,7627,99.6,0,0,,0,interim
+2026-12-31,ON,2,23.9,6840,6039,99.6,790,11.5,16.1,9.7,short modem freeze; interim
